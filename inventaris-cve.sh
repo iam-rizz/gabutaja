@@ -1,12 +1,17 @@
 #!/bin/bash
-# Inventaris versi software untuk pencocokan CVE. HANYA MEMBACA.
-# Tidak menginstal, meng-update, me-restart, atau mengubah konfigurasi.
+# inventaris-cve.sh - Inventaris versi software server untuk pencocokan CVE.
+#
+# HANYA MEMBACA: tidak menginstal, meng-update, me-restart, atau mengubah konfigurasi.
 # (dnf/yum bisa menambah baris di log miliknya sendiri saat daftar patch dibaca.)
 # Tidak mencetak password, license key, IP, domain, maupun username pelanggan.
 #
-# pakai: bash inventaris-cve.sh            -> ringkas (enak ditempel ke chat)
-#        bash inventaris-cve.sh lengkap    -> ringkas + semua paket terpasang + daftar CVE KernelCare
+# Hasil disimpan ke ~/inventaris-<hostname>.txt, layar hanya menampilkan progres.
+#
+# pakai: bash inventaris-cve.sh             -> lengkap (bawaan)
+#        bash inventaris-cve.sh ringkas     -> tanpa daftar semua paket dan daftar CVE KernelCare
+#        NO_COLOR=1 bash inventaris-cve.sh  -> tanpa warna
 
+VERSI=2.0
 export LC_ALL=C COMPOSER_ALLOW_SUPERUSER=1
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -94,7 +99,7 @@ virtualizor() {
   judul VIRTUALIZOR
   # Hanya kunci version/patch yang diambil; file ini juga berisi kredensial
   kv versi "$(grep -hoE "\['(version|patch)'\][[:space:]]*=[[:space:]]*['\"]?[0-9.]+" \
-    /usr/local/virtualizor/globals.php /usr/local/virtualizor/universal.php 2>/dev/null | tr -d "[]'\"" | sort -u | satu_baris)"
+    /usr/local/virtualizor/globals.php /usr/local/virtualizor/universal.php 2>/dev/null | tr -d "[]'\" " | sort -ru | satu_baris)"
   v emps_php   /usr/local/emps/bin/php -v
   v emps_nginx /usr/local/emps/sbin/nginx -v
   v emps_mysql /usr/local/emps/bin/mysqld --version
@@ -308,17 +313,182 @@ patch_tertunda() {
   fi
 }
 
-utama() {
-  MODE=${1:-ringkas}
-  case $MODE in ringkas|lengkap) ;; *) echo "pakai: bash inventaris-cve.sh [ringkas|lengkap]" >&2; return 2;; esac
-  [ "$(id -u)" = 0 ] || echo "PERINGATAN: bukan root, sebagian data akan kosong" >&2
-  PAKET=$(semua_paket)
-  echo "===== INVENTARIS CVE v1 | mode=$MODE | $(date -u +%Y-%m-%dT%H:%M:%SZ) ====="
-  sistem; kernelcare; virtualizor; virtualisasi; cloudlinux; directadmin
-  bahasa; layanan; dasar; port_terbuka; paket; patch_tertunda
-  if [ "$MODE" = lengkap ]; then judul SEMUA_PAKET; echo "$PAKET"; fi
-  printf '\n===== SELESAI =====\n'
+semua_paket_cetak() { judul SEMUA_PAKET; echo "$PAKET"; }
+
+# ------------------------------------------------------------------ tampilan
+siapkan_layar() {
+  TTY=0; LEBAR=200
+  M=; H=; K=; B=; A=; T=; N=
+  OK='[ok]'; LEWAT='[--]'; GARIS='|'
+  [ -t 1 ] || return 0
+  LEBAR=$({ tput cols 2>/dev/tty; } 2>/dev/null); case $LEBAR in ''|*[!0-9]*) LEBAR=80;; esac
+  case ${TERM:-dumb} in dumb) return 0;; esac
+  TTY=1
+  if [ -z "$NO_COLOR" ]; then
+    M=$'\e[31m'; H=$'\e[32m'; K=$'\e[33m'; B=$'\e[36m'; A=$'\e[90m'; T=$'\e[1m'; N=$'\e[0m'
+  fi
+  if [ "$TERM" = linux ]; then BINGKAI=('|' '/' '-' '\'); return 0; fi
+  BINGKAI=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+  OK='✔'; LEWAT='–'; GARIS='│'
 }
 
-# Dibungkus fungsi + stdin ditutup supaya aman dijalankan lewat: ssh host 'bash -s' < skrip
+spanduk() {
+  printf '%s' "$B$T"
+  cat <<'ART'
+
+   ___  _  _ __   __ ___  _  _  _____    _    ___  ___  ___
+  |_ _|| \| |\ \ / /| __|| \| ||_   _|  /_\  | _ \|_ _|/ __|
+   | | | .` | \ V / | _| | .` |  | |   / _ \ |   / | | \__ \
+  |___||_|\_|  \_/  |___||_|\_|  |_|  /_/ \_\|_|_\|___||___/
+ART
+  printf '%s\n  %sCVE v%s%s  %s|  mode %s  |  hanya membaca, tidak mengubah server%s\n\n' "$N" "$T" "$VERSI" "$N" "$A" "$MODE" "$N"
+}
+
+# ambil <SEKSI> <kunci> : nilai pertama "kunci = nilai" di seksi tersebut
+ambil() {
+  awk -v s="[$1]" -v k="$2 = " '/^\[[A-Z_]+\]$/ {di=($0==s); next}
+    di && index($0, k)==1 {print substr($0, length(k)+1); exit}' "$SEMENTARA"
+}
+punya_seksi() { grep -qxF "[$1]" "$SEMENTARA"; }
+# versi_dari <SEKSI> : semua angka versi unik di seksi, urut
+versi_dari() {
+  awk -v s="[$1]" '/^\[[A-Z_]+\]$/ {di=($0==s); next} di && / = / && !/ekstensi/ {
+    sub(/^.* = /, ""); if (match($0, /[0-9]+\.[0-9]+(\.[0-9]+)?/)) print substr($0, RSTART, RLENGTH)}' "$SEMENTARA" |
+    sort -uV | satu_baris
+}
+
+# rincian <fungsi> : satu kalimat temuan untuk ditampilkan di layar; kosong = tidak ada di server ini
+rincian() {
+  local n
+  case $1 in
+    sistem) echo "$(ambil SISTEM os) | $(ambil KERNEL kernel_boot)";;
+    kernelcare)
+      [ -n "$(ambil KERNELCARE versi)$(ambil KERNELCARE kernel_efektif)" ] &&
+        echo "$(ambil KERNELCARE jumlah_cve_dipatch) CVE di-patch | $(ambil KERNELCARE kernel_efektif)";;
+    virtualizor) punya_seksi VIRTUALIZOR && echo "terdeteksi $(ambil VIRTUALIZOR versi)";;
+    virtualisasi)
+      n=$(awk '/^\[[A-Z_]+\]$/ {di=($0=="[HYPERVISOR]"); next} di && / = / && !/^jumlah_/ {print $1}' "$SEMENTARA" | satu_baris)
+      [ -n "$n" ] && echo "$n | $(ambil HYPERVISOR jumlah_vm_qemu) VM QEMU jalan";;
+    cloudlinux) punya_seksi CLOUDLINUX && echo "$(ambil CLOUDLINUX rilis)";;
+    directadmin) punya_seksi DIRECTADMIN && echo "$(ambil DIRECTADMIN versi)";;
+    bahasa)
+      echo "$(versi_dari PHP | wc -w) versi PHP | $(versi_dari PYTHON | wc -w) Python | $(versi_dari NODEJS | wc -w) Node.js";;
+    layanan) awk '/^\[[A-Z_]+\]$/ {di=($0 ~ /WEB_SERVER|DATABASE|MAIL|FTP_DNS|KEAMANAN/ && $0 !~ /PATCH/); next}
+               di && / = / && !/apache_modul|mysql_client|psql/ {print $1}' "$SEMENTARA" | satu_baris;;
+    dasar) echo "openssl $(ambil KOMPONEN_DASAR openssl | grep -oE '[0-9]+\.[0-9.]+[a-z]*' | head -1) | glibc $(ambil KOMPONEN_DASAR glibc | awk '{print $NF}')";;
+    port_terbuka) if ada ss; then echo "$(grep -c '^publik ' "$SEMENTARA") layanan terbuka di luar loopback"; else echo "perintah ss tidak ada"; fi;;
+    paket) echo "$(ambil PAKET_KUNCI jumlah_paket) paket terpasang";;
+    patch_tertunda)
+      n=$(ambil PATCH_KEAMANAN_TERTUNDA jumlah)
+      if [ -n "$n" ]; then echo "$n menunggu (menurut cache lokal)"; else echo "tidak terbaca, lihat file hasil"; fi;;
+    semua_paket_cetak) echo "ditulis ke file";;
+  esac
+}
+
+# langkah <fungsi> <label> : jalankan satu seksi ke file, tampilkan progresnya di layar
+langkah() {
+  local mulai=$SECONDS i=0 info waktu
+  NO=$((NO+1))
+  "$1" >>"$SEMENTARA" 2>>"$SEMENTARA.err" &
+  ANAK=$!
+  if [ "$TTY" = 1 ]; then
+    while kill -0 "$ANAK" 2>/dev/null; do
+      printf '\r  %s%s%s  %s%2d/%d%s  %s ' "$B" "${BINGKAI[i++ % ${#BINGKAI[@]}]}" "$N" "$A" "$NO" "$TOTAL" "$N" "$2"
+      sleep 0.1
+    done
+    printf '\r\e[K'
+  fi
+  wait "$ANAK" 2>/dev/null; ANAK=
+  waktu=$((SECONDS-mulai))s
+  info=$(rincian "$1")
+  if [ -n "$info" ]; then
+    printf '  %s%s%s  %s%2d/%d%s  %-22s %s%4s%s  %s\n' "$H" "$OK" "$N" "$A" "$NO" "$TOTAL" "$N" "$2" "$A" "$waktu" "$N" "${info:0:$((LEBAR > 60 ? LEBAR-44 : 20))}"
+  else
+    printf '  %s%s  %2d/%d  %-22s %4s  tidak ada di server ini%s\n' "$A" "$LEWAT" "$NO" "$TOTAL" "$2" "$waktu" "$N"
+  fi
+}
+
+baris() { [ -n "$2" ] && printf '  %s%s%s %-15s %s\n' "$B" "$GARIS" "$N" "$1" "${2:0:$((LEBAR > 60 ? LEBAR-22 : 40))}"; return 0; }
+
+ringkasan() {
+  local peran= tunda warna=
+  punya_seksi VIRTUALIZOR && peran="$peran + Virtualizor"
+  punya_seksi DIRECTADMIN && peran="$peran + DirectAdmin"
+  punya_seksi CLOUDLINUX  && peran="$peran + CloudLinux"
+  [ -n "$(ambil KERNELCARE versi)" ] && peran="$peran + KernelCare"
+  tunda=$(ambil PATCH_KEAMANAN_TERTUNDA jumlah)
+  [ "${tunda:-0}" -gt 0 ] 2>/dev/null && warna=$K
+  printf '\n  %sRINGKASAN%s\n' "$T" "$N"
+  baris Hostname "$NAMA"
+  baris Peran "${peran# + }"
+  baris OS "$(ambil SISTEM os)"
+  baris Kernel "$(ambil KERNEL kernel_boot)"
+  baris "Kernel efektif" "$(ambil KERNELCARE kernel_efektif)"
+  baris Virtualizor "$(ambil VIRTUALIZOR versi)"
+  baris PHP "$(versi_dari PHP)"
+  baris Python "$(versi_dari PYTHON)"
+  baris Node.js "$(versi_dari NODEJS)"
+  baris Database "$(ambil DATABASE_DAN_CACHE mariadbd)"
+  [ -z "$(ambil DATABASE_DAN_CACHE mariadbd)" ] && baris Database "$(ambil DATABASE_DAN_CACHE mysqld)"
+  printf '  %s%s%s %-15s %s%s%s\n' "$B" "$GARIS" "$N" "Patch tertunda" "$warna" "${tunda:-tidak terbaca}" "$N"
+}
+
+bersihkan() {
+  [ -n "$ANAK" ] && { pkill -P "$ANAK"; kill "$ANAK"; } 2>/dev/null
+  rm -f "$SEMENTARA" "$SEMENTARA.err"
+  [ "$TTY" = 1 ] && printf '\r\e[K'
+  printf '  %sDibatalkan, tidak ada file yang disimpan.%s\n' "$M" "$N"
+  exit 130
+}
+
+utama() {
+  MODE=${1:-lengkap}
+  case $MODE in ringkas|lengkap) ;; *) echo "pakai: bash inventaris-cve.sh [lengkap|ringkas]" >&2; return 2;; esac
+  siapkan_layar
+  NAMA=$(hostname 2>/dev/null); NAMA=${NAMA:-$(uname -n)}
+  HASIL=${HOME:-/root}/inventaris-$(printf '%s' "$NAMA" | tr -c 'A-Za-z0-9._-' '_').txt
+  SEMENTARA=$HASIL.sementara
+  ANAK=; NO=0; TOTAL=12; [ "$MODE" = lengkap ] && TOTAL=13
+  umask 077   # file hasil hanya bisa dibaca pemiliknya
+  if ! { : >"$SEMENTARA" && : >"$SEMENTARA.err"; } 2>/dev/null; then
+    echo "${M}GAGAL: tidak bisa menulis ke ${HOME:-/root}${N}" >&2; return 1
+  fi
+  trap bersihkan INT TERM HUP
+
+  spanduk
+  [ "$(id -u)" = 0 ] || printf '  %sPERINGATAN: bukan root, sebagian data akan kosong%s\n\n' "$K" "$N"
+  echo "===== INVENTARIS CVE v$VERSI | mode=$MODE | $(date -u +%Y-%m-%dT%H:%M:%SZ) =====" >>"$SEMENTARA"
+  PAKET=$(semua_paket)
+
+  langkah sistem         "Sistem, kernel, CPU"
+  langkah kernelcare     "KernelCare"
+  langkah virtualizor    "Virtualizor"
+  langkah virtualisasi   "Hypervisor, jaringan"
+  langkah cloudlinux     "CloudLinux"
+  langkah directadmin    "DirectAdmin"
+  langkah bahasa         "PHP, Python, Node.js"
+  langkah layanan        "Web, DB, mail, DNS"
+  langkah dasar          "Komponen dasar"
+  langkah port_terbuka   "Port terbuka"
+  langkah paket          "Paket kunci"
+  langkah patch_tertunda "Patch tertunda"
+  [ "$MODE" = lengkap ] && langkah semua_paket_cetak "Semua paket"
+
+  if [ -s "$SEMENTARA.err" ]; then
+    { judul PESAN_ERROR; sort -u "$SEMENTARA.err" | head -40 | cut -c1-200; } >>"$SEMENTARA"
+  fi
+  printf '\n===== SELESAI =====\n' >>"$SEMENTARA"
+  ringkasan
+  trap - INT TERM HUP
+  rm -f "$SEMENTARA.err"
+  # Baris penutup hilang berarti file terpotong, misalnya karena disk penuh
+  if [ "$(tail -n 1 "$SEMENTARA")" != "===== SELESAI =====" ] || ! mv -f "$SEMENTARA" "$HASIL"; then
+    rm -f "$SEMENTARA"
+    printf '\n  %sGAGAL menyimpan hasil, cek sisa disk di %s%s\n\n' "$M" "${HOME:-/root}" "$N" >&2; return 1
+  fi
+  printf '\n  %s%s Tersimpan:%s %s%s%s %s(%s KB, %s baris, %ss)%s\n\n' "$H" "$OK" "$N" "$T" "$HASIL" "$N" \
+    "$A" "$(( ($(wc -c <"$HASIL") + 1023) / 1024 ))" "$(wc -l <"$HASIL")" "$SECONDS" "$N"
+}
+
+# Dibungkus fungsi + stdin ditutup supaya aman dijalankan lewat: wget -qO- URL | bash
 utama "$@" </dev/null
