@@ -11,7 +11,7 @@
 #        bash inventaris-cve.sh ringkas     -> tanpa daftar semua paket dan daftar CVE KernelCare
 #        NO_COLOR=1 bash inventaris-cve.sh  -> tanpa warna
 
-VERSI=2.0
+VERSI=2.1
 export LC_ALL=C COMPOSER_ALLOW_SUPERUSER=1
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -167,7 +167,8 @@ directadmin() {
   for n in phpMyAdmin roundcube squirrelmail; do
     [ -e "/var/www/html/$n" ] && kv "$n" "$(basename "$(readlink -f "/var/www/html/$n")")"
   done
-  kv roundcube_versi "$(grep -hoE "RCMAIL_VERSION', *'[^']+" /var/www/html/roundcube/program/include/iniset.php 2>/dev/null | sed "s/.*'//")"
+  n=$(readlink -f /var/www/html/roundcube)   # Roundcube 1.7+ menunjuk ke subfolder public_html
+  kv roundcube_versi "$(grep -hoE "RCMAIL_VERSION', *'[^']+" "$n/program/include/iniset.php" "$n/../program/include/iniset.php" 2>/dev/null | head -1 | sed "s/.*'//")"
   kv phpmyadmin_versi "$(grep -hoE -m1 "VERSION *= *'[0-9.]+" /var/www/html/phpMyAdmin/libraries/classes/Version.php /var/www/html/phpMyAdmin/src/Version.php 2>/dev/null | head -1 | sed "s/.*'//")"
 }
 
@@ -213,8 +214,20 @@ layanan() {
   fi
   v nginx nginx -v
   v varnish varnishd -V
+  v nginx_unit unitd --version
   judul DATABASE_DAN_CACHE
-  local b
+  local b pid exe
+  # Versi yang berjalan bisa berbeda dari biner di PATH. Hanya biner sistem milik root yang
+  # dijalankan: proses bernama sama bisa berasal dari pelanggan atau container.
+  for pid in $(pgrep -x 'mariadbd|mysqld' 2>/dev/null); do
+    [ "$(readlink "/proc/$pid/ns/pid")" = "$(readlink /proc/self/ns/pid)" ] || continue
+    exe=$(readlink "/proc/$pid/exe"); b=${exe% (deleted)}
+    case $b in /usr/sbin/*|/usr/libexec/*|/usr/local/mysql*/bin/*|/usr/local/mariadb*/bin/*) ;; *) continue;; esac
+    [ "$(stat -c %u "$b" 2>/dev/null)" = 0 ] || continue
+    kv database_berjalan "$(j "$b" --version | grep -m1 'Ver ' | cut -c1-120)"
+    [ "$b" = "$exe" ] || echo "database_catatan = biner sudah diganti tetapi layanan belum di-restart"
+    break
+  done
   for b in mariadbd mysqld; do
     if ada $b; then v "$b" $b --version
     elif [ -x /usr/libexec/$b ]; then v "$b" /usr/libexec/$b --version
@@ -277,7 +290,7 @@ port_terbuka() {
   ada ss || { echo "ss tidak ada"; return; }
   ss -lntup 2>/dev/null | awk 'NR>1 && ($1=="tcp" || $1=="udp") {
       alamat=$5; port=alamat; sub(/.*:/, "", port); sub(/:[^:]*$/, "", alamat)
-      nama="?"; if (match($0, /\(\("[^"]+"/)) nama=substr($0, RSTART+3, RLENGTH-4)
+      nama="?"; if (match($0, /\(\("[^"]+"/)) nama=substr($0, RSTART+3, RLENGTH-4); sub(/[ (:\/].*/, "", nama); if (nama == "") nama="(disamarkan)"
       skop=(alamat ~ /^(\[::1\]|127\.|\[::ffff:127\.)/) ? "lokal" : "publik"
       k=skop " " nama "/" $1
       if (!((k, port) in lihat)) { lihat[k, port]=1; n[k]++; if (n[k] <= 25) daftar[k]=daftar[k] " " port }
@@ -428,8 +441,7 @@ ringkasan() {
   baris PHP "$(versi_dari PHP)"
   baris Python "$(versi_dari PYTHON)"
   baris Node.js "$(versi_dari NODEJS)"
-  baris Database "$(ambil DATABASE_DAN_CACHE mariadbd)"
-  [ -z "$(ambil DATABASE_DAN_CACHE mariadbd)" ] && baris Database "$(ambil DATABASE_DAN_CACHE mysqld)"
+  baris Database "$(ambil DATABASE_DAN_CACHE database_berjalan)"
   printf '  %s%s%s %-15s %s%s%s\n' "$B" "$GARIS" "$N" "Patch tertunda" "$warna" "${tunda:-tidak terbaca}" "$N"
 }
 
