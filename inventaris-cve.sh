@@ -11,7 +11,7 @@
 #        bash inventaris-cve.sh ringkas     -> tanpa daftar semua paket dan daftar CVE KernelCare
 #        NO_COLOR=1 bash inventaris-cve.sh  -> tanpa warna
 
-VERSI=2.1
+VERSI=2.2
 export LC_ALL=C COMPOSER_ALLOW_SUPERUSER=1
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -30,11 +30,43 @@ satu_baris() { tr '\n' ' ' | sed 's/  */ /g; s/ $//'; }
 
 semua_paket() {
   if ada rpm; then
-    rpm -qa --qf '%{NAME} %{EPOCH}:%{VERSION}-%{RELEASE}.%{ARCH}\n' 2>/dev/null | sed 's/ (none):/ /' | sort
+    # Database rpm yang rusak sebagian melewatkan paket tetapi tetap keluar dengan kode 0,
+    # jadi pesan galat apa pun dari rpm berarti daftarnya tidak bisa dipercaya
+    local rc
+    set -o pipefail
+    rpm -qa --qf '%{NAME} %{EPOCH}:%{VERSION}-%{RELEASE}.%{ARCH}\n' 2>"$SEMENTARA.rpm" | sed 's/ (none):/ /' | sort
+    rc=$?
+    if [ -s "$SEMENTARA.rpm" ]; then cat "$SEMENTARA.rpm" >>"$SEMENTARA.err"; rc=1; fi
+    rm -f "$SEMENTARA.rpm"
+    return $rc
   elif ada dpkg-query; then
     dpkg-query -W -f '${db:Status-Abbrev} ${Package} ${Version} ${Architecture}\n' 2>/dev/null |
       awk '$1 ~ /^ii/ {print $2, $3 "." $4}' | sort
   fi
+}
+
+# Repo yang menyala saja, satu nama per baris. Tanpa enabled= berarti menyala.
+# Berkas yang tidak bisa dibaca (misalnya symlink putus) dilewati tanpa menggagalkan daftar.
+repo_aktif() {
+  local f
+  for f in /etc/yum.repos.d/*.repo; do
+    [ -r "$f" ] || continue
+    awk -F= '
+      function cetak() { if (n && e) print n }
+      /^\[/ { cetak(); n = $0; gsub(/[][]/, "", n); gsub(/\r/, "", n); e = 1; next }
+      /^[ \t]*enabled[ \t]*=/ {
+        v = $2; gsub(/\r/, "", v); sub(/^[ \t]+/, "", v); sub(/[ \t#].*$/, "", v); v = tolower(v)
+        e = (v !~ /^(0|false|no|off)$/)
+      }
+      END { cetak() }' "$f" 2>/dev/null
+  done | sort -u
+}
+
+# Di dalam container, secure boot yang terbaca adalah milik host: baris tidak ditulis
+# systemd 239 (EL8) tidak mengenali Docker, jadi berkas penanda tetap diperiksa
+en_kontainer() {
+  { ada systemd-detect-virt && systemd-detect-virt -cq 2>/dev/null; } ||
+    [ -e /.dockerenv ] || [ -e /run/.containerenv ]
 }
 
 sistem() {
@@ -47,12 +79,20 @@ sistem() {
   kv virtualisasi "$(systemd-detect-virt 2>/dev/null)"
   kv uptime_hari "$(awk '{print int($1/86400)}' /proc/uptime 2>/dev/null)"
   kv repo "$(cd /etc/yum.repos.d 2>/dev/null && ls -- *.repo 2>/dev/null | satu_baris)"
+  kv repo_aktif "$(repo_aktif | satu_baris)"
   kv repo_apt "$(cd /etc/apt/sources.list.d 2>/dev/null && ls 2>/dev/null | satu_baris)"
 
   judul KERNEL
   kv kernel_boot "$(uname -r)"
   kv kernel_build "$(uname -v)"
   kv kernel_terpasang "$(echo "$PAKET" | grep -E '^(kernel(-core|-lve|-uek|-ml|-lt)?|linux-image-[^ ]*|proxmox-kernel-[^ ]*|pve-kernel-[^ ]*) ' | satu_baris)"
+  if en_kontainer || [ ! -e /sys/firmware ]; then
+    :
+  elif [ -d /sys/firmware/efi ]; then
+    kv secure_boot "$(od -An -t u1 /sys/firmware/efi/efivars/SecureBoot-* 2>/dev/null | awk '{print ($NF == 1) ? "aktif" : "mati"; exit}')"
+  else
+    kv secure_boot "mati (boot BIOS)"
+  fi
   kv modul_aktif "$(awk '{print $1}' /proc/modules 2>/dev/null | sort | satu_baris)"
   for s in kernel.unprivileged_bpf_disabled kernel.unprivileged_userns_clone user.max_user_namespaces \
            kernel.kptr_restrict kernel.dmesg_restrict kernel.yama.ptrace_scope fs.enforce_symlinksifowner \
@@ -88,8 +128,11 @@ kernelcare() {
     echo "-- libcare (patch glibc/openssl)"
     j "$k" --lib-info | cut -c1-200 | head -40
   fi
-  local cve
-  cve=$(timeout 60 "$k" --patch-info 2>/dev/null | grep -oE 'CVE-[0-9]{4}-[0-9]+' | sort -u)
+  local info rc cve
+  info=$(timeout 60 "$k" --patch-info 2>/dev/null); rc=$?
+  cve=$(printf '%s\n' "$info" | grep -oE 'CVE-[0-9]{4}-[0-9]+' | sort -u)
+  # Perintah yang gagal bisa kosong atau hanya sebagian. Tanpa jumlah, aplikasi tahu datanya tidak bisa dipakai.
+  if [ "$rc" != 0 ]; then kv galat_patch_info "kcarectl --patch-info gagal, kode $rc"; return 0; fi
   kv jumlah_cve_dipatch "$(printf '%s' "$cve" | grep -c .)"
   [ "$MODE" = lengkap ] && [ -n "$cve" ] && { echo "-- cve_dipatch_kernelcare"; echo "$cve" | satu_baris; echo; }
 }
@@ -300,9 +343,17 @@ port_terbuka() {
 
 paket() {
   judul PAKET_KUNCI
+  [ "${PAKET_RC:-0}" = 0 ] || kv daftar_paket "tidak lengkap, rpm melaporkan galat"
   echo "(versi-rilis distro; penting karena RHEL/CloudLinux/Debian mem-backport patch tanpa menaikkan versi)"
   echo "$PAKET" | grep -E '^(kernelcare|kcare|libcare|qemucare|lve|lvemanager|lve-utils|lve-stats|cagefs|alt-python-cllib|cl-|cloudlinux|governor-mysql|db-governor|mod_lsapi|liblsapi|alt-php[0-9]+ |alt-php[0-9]+-cli |alt-python[0-9]+ |alt-nodejs[0-9]+ |alt-nodejs[0-9]+-nodejs |alt-ruby[0-9]+ |qemu|libvirt|seabios|edk2|OVMF|lxc|lxd|vzctl|ploop|criu|openvswitch|haproxy|dnsmasq|dhcp-server|isc-dhcp-server|bind |bind9 |glibc |libc6 |openssl |openssl-libs |libssl|openssh-server |sudo |polkit |policykit-1 |polkitd |systemd |bash |curl |libcurl |xz |xz-libs |liblzma5 |zlib|expat |libexpat1 |libxml2|krb5-libs |gnutls |libgnutls30|MariaDB-server|mariadb-server|mysql-server|mysql-community-server|cl-MariaDB|exim|dovecot|httpd |apache2 |nginx |litespeed|openlitespeed|redis |valkey |postgresql[0-9]*-server|ImageMagick|imagemagick |ghostscript |rsync |microcode_ctl |intel-microcode |amd64-microcode |linux-firmware |imunify|ea-|jetbackup|jetapps|acronis|cdp-agent|veeam|zabbix-agent|net-snmp |snmpd |webmin )'
   kv jumlah_paket "$(printf '%s\n' "$PAKET" | grep -c .)"
+}
+
+paket_modul() {
+  # Cabang modul dibutuhkan supaya nodejs 18 tidak dibandingkan dengan advisory nodejs 20
+  ada rpm || return 0
+  judul PAKET_MODUL
+  rpm -qa --qf '%{NAME} %{MODULARITYLABEL}\n' 2>/dev/null | grep -v ' (none)$' | sort -u
 }
 
 patch_tertunda() {
@@ -377,7 +428,8 @@ rincian() {
     sistem) echo "$(ambil SISTEM os) | $(ambil KERNEL kernel_boot)";;
     kernelcare)
       [ -n "$(ambil KERNELCARE versi)$(ambil KERNELCARE kernel_efektif)" ] &&
-        echo "$(ambil KERNELCARE jumlah_cve_dipatch) CVE di-patch | $(ambil KERNELCARE kernel_efektif)";;
+        { n=$(ambil KERNELCARE jumlah_cve_dipatch); [ -n "$n" ] && n="$n CVE di-patch"
+          echo "${n:-daftar CVE tidak terbaca} | $(ambil KERNELCARE kernel_efektif)"; };;
     virtualizor) punya_seksi VIRTUALIZOR && echo "terdeteksi $(ambil VIRTUALIZOR versi)";;
     virtualisasi)
       n=$(awk '/^\[[A-Z_]+\]$/ {di=($0=="[HYPERVISOR]"); next} di && / = / && !/^jumlah_/ {print $1}' "$SEMENTARA" | satu_baris)
@@ -391,6 +443,9 @@ rincian() {
     dasar) echo "openssl $(ambil KOMPONEN_DASAR openssl | grep -oE '[0-9]+\.[0-9.]+[a-z]*' | head -1) | glibc $(ambil KOMPONEN_DASAR glibc | awk '{print $NF}')";;
     port_terbuka) if ada ss; then echo "$(grep -c '^publik ' "$SEMENTARA") layanan terbuka di luar loopback"; else echo "perintah ss tidak ada"; fi;;
     paket) echo "$(ambil PAKET_KUNCI jumlah_paket) paket terpasang";;
+    paket_modul)
+      n=$(sed -n '/^\[PAKET_MODUL\]$/,/^\[/p' "$SEMENTARA" | grep -c ' ')
+      punya_seksi PAKET_MODUL && echo "$n paket berasal dari modul";;
     patch_tertunda)
       n=$(ambil PATCH_KEAMANAN_TERTUNDA jumlah)
       if [ -n "$n" ]; then echo "$n menunggu (menurut cache lokal)"; else echo "tidak terbaca, lihat file hasil"; fi;;
@@ -447,7 +502,7 @@ ringkasan() {
 
 bersihkan() {
   [ -n "$ANAK" ] && { pkill -P "$ANAK"; kill "$ANAK"; } 2>/dev/null
-  rm -f "$SEMENTARA" "$SEMENTARA.err"
+  rm -f "$SEMENTARA" "$SEMENTARA.err" "$SEMENTARA.rpm"
   [ "$TTY" = 1 ] && printf '\r\e[K'
   printf '  %sDibatalkan, tidak ada file yang disimpan.%s\n' "$M" "$N"
   exit 130
@@ -460,7 +515,7 @@ utama() {
   NAMA=$(hostname 2>/dev/null); NAMA=${NAMA:-$(uname -n)}
   HASIL=${HOME:-/root}/inventaris-$(printf '%s' "$NAMA" | tr -c 'A-Za-z0-9._-' '_').txt
   SEMENTARA=$HASIL.sementara
-  ANAK=; NO=0; TOTAL=12; [ "$MODE" = lengkap ] && TOTAL=13
+  ANAK=; NO=0; TOTAL=13; [ "$MODE" = lengkap ] && TOTAL=14
   umask 077   # file hasil hanya bisa dibaca pemiliknya
   if ! { : >"$SEMENTARA" && : >"$SEMENTARA.err"; } 2>/dev/null; then
     echo "${M}GAGAL: tidak bisa menulis ke ${HOME:-/root}${N}" >&2; return 1
@@ -470,7 +525,7 @@ utama() {
   spanduk
   [ "$(id -u)" = 0 ] || printf '  %sPERINGATAN: bukan root, sebagian data akan kosong%s\n\n' "$K" "$N"
   echo "===== INVENTARIS CVE v$VERSI | mode=$MODE | $(date -u +%Y-%m-%dT%H:%M:%SZ) =====" >>"$SEMENTARA"
-  PAKET=$(semua_paket)
+  PAKET=$(semua_paket); PAKET_RC=$?
 
   langkah sistem         "Sistem, kernel, CPU"
   langkah kernelcare     "KernelCare"
@@ -483,6 +538,7 @@ utama() {
   langkah dasar          "Komponen dasar"
   langkah port_terbuka   "Port terbuka"
   langkah paket          "Paket kunci"
+  langkah paket_modul    "Paket modul"
   langkah patch_tertunda "Patch tertunda"
   [ "$MODE" = lengkap ] && langkah semua_paket_cetak "Semua paket"
 
