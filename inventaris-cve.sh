@@ -11,13 +11,13 @@
 #        bash inventaris-cve.sh ringkas     -> tanpa daftar semua paket dan daftar CVE KernelCare
 #        NO_COLOR=1 bash inventaris-cve.sh  -> tanpa warna
 
-VERSI=2.2
+VERSI=2.4
 export LC_ALL=C COMPOSER_ALLOW_SUPERUSER=1
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 judul() { printf '\n[%s]\n' "$1"; }
 ada()   { command -v "$1" >/dev/null 2>&1; }
-j()     { timeout 20 "$@" 2>&1; }
+j()     { timeout -k 5 20 "$@" 2>&1; }
 # kv <label> <baris>  : cetak hanya bila ada isinya
 kv()    { [ -n "$2" ] && printf '%s = %s\n' "$1" "$2"; return 0; }
 # v <label> <perintah...> : baris pertama output yang memuat angka versi
@@ -135,6 +135,21 @@ kernelcare() {
   if [ "$rc" != 0 ]; then kv galat_patch_info "kcarectl --patch-info gagal, kode $rc"; return 0; fi
   kv jumlah_cve_dipatch "$(printf '%s' "$cve" | grep -c .)"
   [ "$MODE" = lengkap ] && [ -n "$cve" ] && { echo "-- cve_dipatch_kernelcare"; echo "$cve" | satu_baris; echo; }
+}
+
+# Kernel OpenVZ 7 ditambal ReadyKernel lewat kpatch. Yang dicatat patch yang aktif, bukan paket yang terpasang.
+patch_openvz() {
+  case "$(uname -r)" in *.vz7.*) ;; *) return 0;; esac
+  judul READYKERNEL
+  local m
+  m=$(awk '{print $1}' /proc/modules 2>/dev/null | grep -iE 'kpatch|readykernel' | sort | satu_baris)
+  kv modul "${m:-tidak ada}"
+  if ada readykernel; then
+    echo "-- readykernel info"
+    j readykernel info | cut -c1-200 | head -20
+  else
+    echo "perintah readykernel tidak ada"
+  fi
 }
 
 virtualizor() {
@@ -258,6 +273,12 @@ layanan() {
   v nginx nginx -v
   v varnish varnishd -V
   v nginx_unit unitd --version
+  # Versinya hanya tertulis di dalam modul Apache. Dibaca sebagai teks, modulnya tidak dijalankan.
+  local m
+  m=$(grep -rhoE '^[[:space:]]*LoadModule[[:space:]]+security2_module[[:space:]]+[^[:space:]]+' /etc/httpd/conf /etc/httpd/conf.modules.d 2>/dev/null | awk '{print $3; exit}' | tr -d '"')
+  # Modul yang tidak dimuat Apache tidak dilaporkan, karena bisa sisa dari versi lama.
+  case $m in ''|/*) ;; *) m=/etc/httpd/$m;; esac
+  [ -n "$m" ] && kv modsecurity "$(grep -aohm1 'ModSecurity for Apache/[0-9][0-9.]*' "$m" 2>/dev/null | head -1 | sed 's|.*/||')"
   judul DATABASE_DAN_CACHE
   local b pid exe
   # Versi yang berjalan bisa berbeda dari biner di PATH. Hanya biner sistem milik root yang
@@ -305,6 +326,7 @@ layanan() {
 }
 
 dasar() {
+  local b
   judul KOMPONEN_DASAR
   v openssh ssh -V
   v openssl openssl version
@@ -320,6 +342,16 @@ dasar() {
   v screen screen --version
   v tmux tmux -V
   v imagemagick convert -version
+  # Sisa CustomBuild, yang tetap dipakai PHP sampai dihapus. Yang tidak ada ikut ditulis, supaya penghapusannya terbukti.
+  if [ -x /usr/local/bin/magick ] || [ -x /usr/local/bin/convert ]; then
+    for b in /usr/local/bin/magick /usr/local/bin/convert; do [ -x "$b" ] && break; done
+    b=$(j "$b" -version | grep -m1 -oE 'ImageMagick [0-9]+\.[0-9.-]+' | cut -d' ' -f2)
+    kv imagemagick_lokal "${b:-tidak terbaca}"
+  elif ls /usr/local/lib*/libMagickCore-*.so* >/dev/null 2>&1; then
+    echo "imagemagick_lokal = tidak terbaca"
+  else
+    echo "imagemagick_lokal = tidak ada"
+  fi
   v ghostscript gs --version
   v ffmpeg ffmpeg -version
   v snmpd snmpd -v
@@ -430,6 +462,9 @@ rincian() {
       [ -n "$(ambil KERNELCARE versi)$(ambil KERNELCARE kernel_efektif)" ] &&
         { n=$(ambil KERNELCARE jumlah_cve_dipatch); [ -n "$n" ] && n="$n CVE di-patch"
           echo "${n:-daftar CVE tidak terbaca} | $(ambil KERNELCARE kernel_efektif)"; };;
+    patch_openvz)
+      n=$(ambil READYKERNEL modul); [ "$n" = "tidak ada" ] && n="tidak ada patch yang aktif"
+      echo "$n";;
     virtualizor) punya_seksi VIRTUALIZOR && echo "terdeteksi $(ambil VIRTUALIZOR versi)";;
     virtualisasi)
       n=$(awk '/^\[[A-Z_]+\]$/ {di=($0=="[HYPERVISOR]"); next} di && / = / && !/^jumlah_/ {print $1}' "$SEMENTARA" | satu_baris)
@@ -515,7 +550,7 @@ utama() {
   NAMA=$(hostname 2>/dev/null); NAMA=${NAMA:-$(uname -n)}
   HASIL=${HOME:-/root}/inventaris-$(printf '%s' "$NAMA" | tr -c 'A-Za-z0-9._-' '_').txt
   SEMENTARA=$HASIL.sementara
-  ANAK=; NO=0; TOTAL=13; [ "$MODE" = lengkap ] && TOTAL=14
+  ANAK=; NO=0; TOTAL=14; [ "$MODE" = lengkap ] && TOTAL=15
   umask 077   # file hasil hanya bisa dibaca pemiliknya
   if ! { : >"$SEMENTARA" && : >"$SEMENTARA.err"; } 2>/dev/null; then
     echo "${M}GAGAL: tidak bisa menulis ke ${HOME:-/root}${N}" >&2; return 1
@@ -529,6 +564,7 @@ utama() {
 
   langkah sistem         "Sistem, kernel, CPU"
   langkah kernelcare     "KernelCare"
+  langkah patch_openvz   "ReadyKernel (OpenVZ 7)"
   langkah virtualizor    "Virtualizor"
   langkah virtualisasi   "Hypervisor, jaringan"
   langkah cloudlinux     "CloudLinux"
